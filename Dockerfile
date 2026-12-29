@@ -38,6 +38,7 @@ COPY README.md LICENSE.txt /app/
 RUN chmod +x /app/docker/entrypoint.sh && mkdir -p /data /logs
 
 #make the /data and /logs directories available as volumes for persistent storage
+#these paths are for inside the container but in the docker-compose they are mapped to juno_data and juno_logs
 VOLUME ["/data", "/logs"]
 
 #container runs the entrypoint.sh by default and unless specified otherwise, runs the cron daemon to execute the scheduled tasks
