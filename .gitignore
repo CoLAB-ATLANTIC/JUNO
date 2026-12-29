@@ -1,5 +1,8 @@
 notebooks/.ipynb_checkpoints/*
 data/*
+/juno_data/
+/juno_logs/
+/.env
 notebooks/jfm.csv
 notebooks/amj.csv
 notebooks/jas.csv
