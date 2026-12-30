@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """JUNO AVISO trajectory download, daily eddy maps and atomic QNAP publication.
 
-Place in JUNO/src/. Default: fill gaps from the first local product to the
-latest shared AVISO date. An empty archive starts at that latest date.
+Save this file in JUNO/src. Run once with --configure to test the AVISO
+login and save it in ~/.config/juno/aviso.json (private plaintext, mode 0600).
+Then run without arguments to fill gaps in data/AVISO_netcdf and publish to QNAP.
+An empty archive starts at the latest date shared by both trajectory files.
 """
 import argparse
 import datetime as dt
@@ -15,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,7 @@ from shapely.geometry import Polygon
 plt.rcParams.update({"figure.figsize": (12, 10), "figure.autolayout": True, "figure.dpi": 100})
 LOG = logging.getLogger("juno.eddies")
 DATA = Path(os.environ.get("JUNO_DATA_DIR") or Path(__file__).resolve().parents[1] / "data")
+CONFIG = Path.home() / ".config" / "juno" / "aviso.json"
 PUBLIC = Path("/mnt/qnap/products/public/marine/ocean-indicators/eddies")
 BASE = "https://tds-odatis.aviso.altimetry.fr/thredds"
 COLLECTION = "dataset-duacs-nrt-value-added-eddy-trajectory"
@@ -41,21 +45,29 @@ FIELDS = ("cyc_shape", "cyc_centr", "anticyc_shape", "anticyc_centr")
 DAY = dt.timedelta(days=1)
 
 
-def credentials(prompt):
-    """Use one systemd credential containing a username and password on separate lines."""
-    if prompt:
+def credentials(config, configure=False):
+    """Read an owner-only JSON file or prompt once during configuration."""
+    if configure:
         if not sys.stdin.isatty():
-            raise ValueError("--prompt requires a terminal")
-        user = getpass.getpass("AVISO username (hidden): ")
+            raise ValueError("--configure requires an interactive terminal")
+        user = getpass.getpass("AVISO username (hidden): ").strip()
         password = getpass.getpass("AVISO password (hidden): ")
     else:
-        folder = os.environ.get("CREDENTIALS_DIRECTORY")
-        if not folder:
-            raise RuntimeError("Run as the configured systemd service or use --prompt")
-        parts = (Path(folder) / "aviso").read_text(encoding="utf-8").splitlines()
-        if len(parts) != 2:
-            raise ValueError("Invalid AVISO credential format")
-        user, password = parts
+        try:
+            fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise RuntimeError(f"No login at {config}. Run with --configure first.") from None
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise PermissionError(f"{config} must belong to this user and have mode 600")
+            try:
+                values = json.load(handle)
+                user, password = values["EDDIES_USER"], values["EDDIES_PASS"]
+                if not isinstance(user, str) or not isinstance(password, str):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError):
+                raise ValueError(f"Invalid AVISO config at {config}. Run --configure again.") from None
     if not user or ":" in user or not password:
         raise ValueError("Invalid AVISO username or empty password")
     try:
@@ -64,6 +76,30 @@ def credentials(prompt):
     except UnicodeEncodeError:
         raise ValueError("AVISO Basic authentication requires Latin-1 credentials") from None
     return user, password
+
+
+def save_login(config, auth):
+    """Atomically replace only the AVISO login after a successful access test."""
+    config.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if config.is_symlink() or (config.exists() and not config.is_file()):
+        raise ValueError(f"Expected a regular config file at {config}")
+    if config.exists():
+        try:
+            old = json.loads(config.read_text(encoding="utf-8"))
+            if not isinstance(old, dict) or set(old) != {"EDDIES_USER", "EDDIES_PASS"}:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"Refusing to overwrite an unrelated file at {config}") from None
+    fd, name = tempfile.mkstemp(dir=config.parent, prefix=".aviso-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump({"EDDIES_USER": auth[0], "EDDIES_PASS": auth[1]}, handle)
+            handle.write("\n")
+        os.replace(name, config)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    LOG.info("Saved private AVISO login to %s (mode 600)", config)
 
 
 def check_response(response, partial=False):
@@ -245,64 +281,22 @@ def _new_eddy_figure():
     return fig, axis
 
 
-def eddies_arrays(
-    eddie_cyc_lons,
-    eddie_cyc_lats,
-    centro_cyc_x,
-    centro_cyc_y,
-    eddie_anti_lons,
-    eddie_anti_lats,
-    centro_anti_x,
-    centro_anti_y,
-):
-    """
-    Render cyclonic and anticyclonic shapes and centroids directly in memory.
-
-    This preserves the four arrays used by create_product without creating PNG
-    files in the AVISO_images directory.
-    """
-    fig, axis = _new_eddy_figure()
-    for longitudes, latitudes in zip(eddie_cyc_lons, eddie_cyc_lats):
-        axis.plot(longitudes, latitudes, color="green")
-    array_cyc_shape = _figure_to_binary_array(fig)
-    plt.close(fig)
-
-    fig, axis = _new_eddy_figure()
-    for longitude, latitude in zip(centro_cyc_x, centro_cyc_y):
-        axis.scatter(
-            longitude,
-            latitude,
-            marker=".",
-            color="m",
-            linewidths=0.1,
-        )
-    array_cyc_centroids = _figure_to_binary_array(fig)
-    plt.close(fig)
-
-    fig, axis = _new_eddy_figure()
-    for longitudes, latitudes in zip(eddie_anti_lons, eddie_anti_lats):
-        axis.plot(longitudes, latitudes, color="red")
-    array_anti_shape = _figure_to_binary_array(fig)
-    plt.close(fig)
-
-    fig, axis = _new_eddy_figure()
-    for longitude, latitude in zip(centro_anti_x, centro_anti_y):
-        axis.scatter(
-            longitude,
-            latitude,
-            marker=".",
-            color="m",
-            linewidths=0.1,
-        )
-    array_anti_centroids = _figure_to_binary_array(fig)
-    plt.close(fig)
-
-    return (
-        array_cyc_shape,
-        array_cyc_centroids,
-        array_anti_shape,
-        array_anti_centroids,
-    )
+def eddies_arrays(*tracks):
+    """Render the original four masks in memory, without intermediate PNGs."""
+    arrays = []
+    for offset, colour in ((0, "green"), (4, "red")):
+        lons, lats, cx, cy = tracks[offset:offset+4]
+        fig, axis = _new_eddy_figure()
+        for x, y in zip(lons, lats):
+            axis.plot(x, y, color=colour)
+        arrays.append(_figure_to_binary_array(fig))
+        plt.close(fig)
+        fig, axis = _new_eddy_figure()
+        for x, y in zip(cx, cy):
+            axis.scatter(x, y, marker=".", color="m", linewidths=0.1)
+        arrays.append(_figure_to_binary_array(fig))
+        plt.close(fig)
+    return tuple(arrays)
 
 
 def filename(day):
@@ -450,11 +444,6 @@ def run(args, session):
             raise ValueError("No local product exists in the requested date range")
     else:
         names, start, latest = catalogue(session)
-        if args.probe:
-            for name in names:
-                transfer(session, name)
-            LOG.info("AVISO returned NetCDF headers for both files")
-            return 0
         first = args.start_date or min(existing, default=args.end_date or latest)
         end = args.end_date or latest
         if end > latest:
@@ -530,7 +519,7 @@ def run(args, session):
             LOG.info("First and last missing dates: %s and %s", pending[0], pending[-1])
         return int(bool(failures))
     if pending:
-        session.auth = credentials(args.prompt)
+        session.auth = credentials(args.config)
         check_mount(args.work_dir)
         args.work_dir.mkdir(parents=True, exist_ok=True)
         sources = []
@@ -572,20 +561,32 @@ def main(argv=None):
     p.add_argument("--start-date", type=dt.date.fromisoformat, help="Inclusive YYYY-MM-DD")
     p.add_argument("--end-date", type=dt.date.fromisoformat, help="Inclusive YYYY-MM-DD")
     p.add_argument("--force", action="store_true", help="Regenerate selected dates, or recheck copies with --publish-only")
-    p.add_argument("--prompt", action="store_true", help="Enter AVISO credentials via a hidden terminal prompt")
+    p.add_argument("--config", type=Path, default=CONFIG, help="Private JSON path (default ~/.config/juno/aviso.json)")
     p.add_argument("--local-only", action="store_true", help="Do not access QNAP")
     p.add_argument("--publish-only", action="store_true", help="Sync valid local products without contacting AVISO")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--dry-run", action="store_true", help="Plan using public catalogue, without writes or credentials")
+    group.add_argument("--configure", action="store_true", help="Prompt, test AVISO access and save the login")
     group.add_argument("--probe", action="store_true", help="Test authenticated access to both file headers only")
     group.add_argument("--check-storage", action="store_true", help="Check mounts, create folders and test writes")
     args = p.parse_args(argv)
-    if args.publish_only and (args.local_only or args.probe):
-        p.error("--publish-only cannot be combined with --local-only or --probe")
+    if args.publish_only and (args.local_only or args.probe or args.configure):
+        p.error("--publish-only cannot be combined with --local-only, --configure or --probe")
     if args.start_date and args.end_date and args.start_date > args.end_date:
         p.error("Start date must be on or before end date")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        args.config = args.config.expanduser().absolute()
+        if args.configure or args.probe:
+            with requests.Session() as session:
+                session.auth = credentials(args.config, args.configure)
+                names, _, _ = catalogue(session)
+                for name in names:
+                    transfer(session, name)
+                LOG.info("Access test passed for both AVISO files")
+                if args.configure:
+                    save_login(args.config, session.auth)
+            return 0
         args.local_dir = args.local_dir.absolute()
         args.public_dir = args.public_dir.absolute()
         args.work_dir = args.work_dir.absolute()
@@ -597,9 +598,6 @@ def main(argv=None):
             return 0
         with requests.Session() as session:
             session.headers["User-Agent"] = "JUNO-AVISO/1.0"
-            if args.probe:
-                session.auth = credentials(args.prompt)
-                return run(args, session)
             check_mount(args.local_dir)
             if args.dry_run:
                 return run(args, session)
