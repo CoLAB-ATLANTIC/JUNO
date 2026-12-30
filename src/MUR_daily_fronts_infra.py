@@ -3,7 +3,8 @@
 
 Place in JUNO/src alongside BOA.py and CayulaCornillon_xarray.py.
 The default window is seven calendar days ending at the newest available analysis.
-Use --dry-run to inspect files, --local-only to test, or --force after a code change.
+Requires data/atlantic_shapefile/aoi_atlantic_clip.shp or --shapefile OCEAN_POLYGON.
+Use --dry-run to inspect the mask, --local-only to test, or --force to rebuild.
 """
 import argparse
 import fcntl
@@ -22,7 +23,7 @@ import cv2
 import matplotlib
 import numpy as np
 import xarray as xr
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter, label
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -101,7 +102,7 @@ def discover(args):
     return jobs
 
 
-def read_day(path, day):
+def read_day(path, day, ocean):
     """Check the regional downloader's date, time, units and native grid."""
     with xr.open_dataset(path, engine="netcdf4") as raw:
         a = raw.analysed_sst.rename({"latitude": "lat", "longitude": "lon"})
@@ -121,47 +122,81 @@ def read_day(path, day):
         for key in ("source", "granule_id", "cmr_updated"):
             if key in raw.attrs:
                 ds.attrs[key] = raw.attrs[key]
-    sst = ds.analysed_sst.values
-    if not np.isfinite(sst).any() or np.nanmin(sst) < -5 or np.nanmax(sst) > 50:
-        raise ValueError("Missing SST or temperatures outside -5 to 50 C")
-    LOG.info("%s: grid %s, SST %.2f to %.2f C", path.name, sst.shape,
-             np.nanmin(sst), np.nanmax(sst))
+    # Work in memory. A finite temperature can belong to a lake or river.
+    sst = ds.analysed_sst.values[0]
+    finite = np.isfinite(sst)
+    valid = atlantic_component(ocean & finite)
+    sst[~valid] = np.nan
+    if np.nanmin(sst) < -5 or np.nanmax(sst) > 50:
+        raise ValueError("Ocean temperatures outside -5 to 50 C")
+    LOG.info("%s: %d ocean SST cells, %d finite cells excluded, %.2f to %.2f C",
+             path.name, valid.sum(), (finite & ~valid).sum(), np.nanmin(sst), np.nanmax(sst))
     return ds
 
 
+def atlantic_component(water):
+    """Keep the main ocean body. Diagonal contact alone does not connect a lake."""
+    components, n = label(water)  # 4-neighbour connectivity
+    if n == 0:
+        raise ValueError("No valid SST in the Atlantic polygon")
+    # Identify the open Atlantic using the offshore portion of this fixed MUR grid.
+    offshore = components[:, LON <= -12]
+    counts = np.bincount(offshore.ravel(), minlength=n + 1)
+    if not counts[1:].any():
+        raise ValueError("No offshore Atlantic coverage west of 12 W. Check the ocean polygon.")
+    return components == (1 + counts[1:].argmax())
+
+
 def ocean_mask(shapefile):
-    """Optional Canny-only ocean polygon. Keep the full native grid."""
-    if shapefile is None:
-        return None
+    """Rasterize JUNO's open-ocean polygon at the native MUR cell centres."""
     import geopandas as gpd
     from rasterio.features import geometry_mask
     from rasterio.transform import from_origin
 
+    if not shapefile.is_file():
+        raise FileNotFoundError(
+            f"Missing open-ocean mask {shapefile}. Supply JUNO's .shp, .shx, .dbf and .prj "
+            "or use --shapefile PATH. Refusing unmasked processing.")
     area = gpd.read_file(shapefile)
-    if area.empty or area.crs is None or not area.is_valid.all() or area.is_empty.any():
-        raise ValueError("Expected valid polygons with a defined CRS")
-    # Pixel centres coincide with the SST nodes. Latitude in JUNO increases northward.
+    if (area.empty or area.crs is None or not area.is_valid.all() or area.is_empty.any()
+            or not area.geom_type.isin(["Polygon", "MultiPolygon"]).all()):
+        raise ValueError("Expected valid open-ocean polygons with a defined CRS")
+    # The first MUR row is the southernmost row. Rasterio starts in the north.
     mask = geometry_mask(area.to_crs(4326).geometry, out_shape=(LAT.size, LON.size),
-                         transform=from_origin(-19.005, 45.005, 0.01, 0.01), invert=True)
-    if not mask.any():
-        raise ValueError("The mask does not overlap the MUR region")
-    return np.flipud(mask)
+                         transform=from_origin(-19.005, 45.005, 0.01, 0.01),
+                         all_touched=False, invert=True)
+    mask = atlantic_component(np.flipud(mask))
+    # Reject a bounding box or a land polygon covering inland Iberia.
+    if mask[np.abs(LAT - 40).argmin(), np.abs(LON + 6.5).argmin()]:
+        raise ValueError("Mask includes inland Iberia at 40 N, 6.5 W. Supply an ocean polygon.")
+    LOG.info("Ocean mask %s: %d of %d grid cells", shapefile, mask.sum(), mask.size)
+    return mask
 
 
-def detect(ds, ocean):
-    """Retain the MUR settings and orientation in MUR_daily_fronts_netcdf3.py."""
+def front_domain(valid):
+    """Exclude the first ocean cell beside land or missing data, as in JUNO CMEMS."""
+    return binary_erosion(valid, structure=np.ones((3, 3), dtype=bool), border_value=1)
+
+
+def detect(ds):
+    """The input SST has already been limited to connected Atlantic water."""
     sst = ds.analysed_sst.values[0]
+    valid = np.isfinite(sst)
     low, high = np.nanmin(sst), np.nanmax(sst)
     if high == low:
-        return [np.full(sst.shape, np.nan, dtype="f4") for _ in range(3)]
+        return [np.zeros(sst.shape, dtype=bool) for _ in range(3)]
 
+    # Avoid introducing a false step to zero at the coastline. Only the temporary
+    # OpenCV image is extended using the nearest valid ocean value. No inland SST
+    # participates, and the extension is never saved or passed to BOA or CCA.
     scaled = (sst - low) * (1 / (high - low) * 255)
-    image = np.flipud(np.nan_to_num(scaled).astype("uint8"))
+    if not valid.all():
+        nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        scaled[~valid] = scaled[tuple(nearest[:, ~valid])]
+    image = np.flipud(scaled.astype("uint8"))
     edges = cv2.Canny(gaussian_filter(image, sigma=5), 120, 220,
                       apertureSize=5, L2gradient=False)
     canny = np.flipud(edges) == 255
-    if ocean is not None:
-        canny &= ocean & np.isfinite(sst)
 
     gradient = BOA.boa(lon=ds.lon.values.astype(float), lat=ds.lat.values.astype(float),
                        ingrid=sst.copy(), nodata=np.nan, direction=False)
@@ -181,7 +216,7 @@ def detect(ds, ocean):
         raise ValueError("CCA point outside the MUR grid")
     hits = np.zeros(sst.shape, dtype=bool)
     hits[rows, cols] = True
-    return [np.where(layer, 1, np.nan).astype("f4") for layer in (canny, boa, np.flipud(hits))]
+    return canny, boa, np.flipud(hits)
 
 
 def processing_key(ocean):
@@ -189,8 +224,7 @@ def processing_key(ocean):
     key = hashlib.sha256()
     for path in (__file__, BOA.__file__, cca.__file__):
         key.update(Path(path).read_bytes())
-    if ocean is not None:
-        key.update(ocean.tobytes())
+    key.update(ocean.tobytes())
     return key
 
 
@@ -203,15 +237,18 @@ def product_key(ds, day, base):
     return key.hexdigest()
 
 
-def build(ds, day, ocean, key):
+def build(ds, day, allowed, key):
     sst = ds.analysed_sst.values[0].astype("f4")
-    arrays = [sst, *detect(ds, ocean)]
+    layers = [np.where(allowed & hits, 1, np.nan).astype("f4") for hits in detect(ds)]
+    arrays = [sst, *layers]
     product = xr.Dataset(
         {name: (("lat", "lon"), arr) for name, arr in zip(FIELDS, arrays)},
         coords={"lat": LAT.astype("f4"), "lon": LON.astype("f4")},
         attrs={**ds.attrs, "title": f"MUR {day:%Y%m%d} Fronts Arrays (Xarrays)",
                "analysis_time": f"{day}T09:00:00Z", "processing_key": key,
-               "canny_ocean_mask": "yes" if ocean is not None else "no"})
+               "canny_ocean_mask": "yes",
+               "ocean_mask": "Atlantic polygon and connected valid SST, 4-neighbour",
+               "front_exclusion": "One cell bordering masked or missing SST"})
     product.lat.attrs["units"] = "degrees_north"
     product.lon.attrs["units"] = "degrees_east"
     product.sst.attrs.update(units="C", description="Sea surface temperature in Celsius")
@@ -220,7 +257,7 @@ def build(ds, day, ocean, key):
     return product
 
 
-def matches(path, key, expected=None):
+def matches(path, key, valid, allowed, expected=None):
     if not path.is_file():
         return False
     try:
@@ -237,8 +274,11 @@ def matches(path, key, expected=None):
                 if expected is not None and not np.array_equal(
                         values, expected[name].values, equal_nan=True):
                     return False
+                if not np.isnan(values[~(valid if name == "sst" else allowed)]).all():
+                    LOG.warning("%s contains %s outside its ocean mask", path, name)
+                    return False
                 if name == "sst":
-                    if not np.isfinite(values).any() or np.nanmin(values) < -5 or np.nanmax(values) > 50:
+                    if not np.isfinite(values[valid]).all() or np.nanmin(values) < -5 or np.nanmax(values) > 50:
                         return False
                 elif not np.all(np.isnan(values) | (values == 1)):
                     return False
@@ -272,30 +312,30 @@ def atomic_save(target, writer, raw, before):
 
 def process(args, day, path, ocean, base):
     before = signature(path)
-    ds = read_day(path, day)
+    ds = read_day(path, day, ocean)
     if signature(path) != before:
         raise RuntimeError("Input changed during read")
-    if ocean is not None and not np.any(ocean & np.isfinite(ds.analysed_sst.values[0])):
-        raise ValueError("No valid SST inside Canny mask")
+    valid = ocean & np.isfinite(ds.analysed_sst.values[0])
+    allowed = front_domain(valid)
     key = product_key(ds, day, base)
     local = args.local_dir / path.name
     public = args.public_dir / path.name
-    current = not args.force and matches(local, key)
+    current = not args.force and matches(local, key, valid, allowed)
     if args.dry_run:
         LOG.info("%s: %s", day, "local product current" if current else "would compute fronts")
         return
     if not current:
         LOG.info("%s: running Canny, BOA and CCA", day)
-        product = build(ds, day, ocean, key)
+        product = build(ds, day, allowed, key)
 
         def save(temp):
             encoding = {k: {"zlib": True, "complevel": 3, "fletcher32": True} for k in FIELDS}
             product.to_netcdf(temp, engine="netcdf4", format="NETCDF4", encoding=encoding)
-            if not matches(temp, key, product):
+            if not matches(temp, key, valid, allowed, product):
                 raise ValueError("Local NetCDF verification failed")
 
         atomic_save(local, save, path, before)
-        LOG.info("Saved %s", local)
+        LOG.info("Saved %s (verified ocean mask for SST, Canny, BOA and CCA)", local)
     else:
         LOG.info("%s: reusing verified local product", day)
     if args.local_only:
@@ -338,7 +378,8 @@ def main(argv=None):
                         help="Days ending at latest available SST or --end-date (default 7)")
     parser.add_argument("--start-date", type=date.fromisoformat, help="Override window start, YYYY-MM-DD")
     parser.add_argument("--end-date", type=date.fromisoformat, help="Inclusive end, YYYY-MM-DD")
-    parser.add_argument("--shapefile", type=Path, help="Optional open-ocean polygon for Canny only")
+    parser.add_argument("--shapefile", type=Path, default=DATA / "atlantic_shapefile/aoi_atlantic_clip.shp",
+                        help="Open-ocean polygon for SST and all three detectors")
     parser.add_argument("--dry-run", action="store_true", help="Inspect inputs without detecting or writing")
     parser.add_argument("--local-only", action="store_true", help="Skip public QNAP output")
     parser.add_argument("--force", action="store_true", help="Recompute even if the local product is current")
