@@ -45,8 +45,34 @@ FIELDS = ("cyc_shape", "cyc_centr", "anticyc_shape", "anticyc_centr")
 DAY = dt.timedelta(days=1)
 
 
+def check_login_file(config, info):
+    """Validate the open file. Only a system service's own credential may use ACLs."""
+    if not stat.S_ISREG(info.st_mode):
+        raise PermissionError(f"Expected a regular login file at {config}")
+    uid = os.geteuid()
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == uid and not mode & 0o077:
+        return
+
+    # LoadCredential can grant the service read access via a named ACL.
+    # The file can remain root-owned and the ACL mask appears as group read.
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    path = Path(config)
+    if (directory and path == Path(directory) / "aviso.json"
+            and path.parent.parent == Path("/run/credentials")
+            and path.parent.name.endswith(".service")
+            and path.resolve(strict=True) == path
+            and info.st_uid in (0, uid) and mode in (0o400, 0o440, 0o600, 0o640)):
+        return
+    raise PermissionError(
+        f"Unexpected AVISO credential permissions at {path} "
+        f"(owner UID {info.st_uid}, mode {mode:04o}, process UID {uid}). "
+        "Personal login files must be private and owned by the current user."
+    )
+
+
 def credentials(config, configure=False):
-    """Read an owner-only JSON file or prompt once during configuration."""
+    """Read a private login or systemd credential, or prompt during configuration."""
     if configure:
         if not sys.stdin.isatty():
             raise ValueError("--configure requires an interactive terminal")
@@ -58,9 +84,7 @@ def credentials(config, configure=False):
         except FileNotFoundError:
             raise RuntimeError(f"No login at {config}. Run with --configure first.") from None
         with os.fdopen(fd, encoding="utf-8") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise PermissionError(f"{config} must belong to this user and have mode 600")
+            check_login_file(config, os.fstat(handle.fileno()))
             try:
                 values = json.load(handle)
                 user, password = values["EDDIES_USER"], values["EDDIES_PASS"]
