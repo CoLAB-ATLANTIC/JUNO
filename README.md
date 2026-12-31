@@ -1,70 +1,220 @@
-# JUNO
+# JUNO — Production infrastructure
 
+JUNO produces daily NetCDF maps of ocean temperature fronts and eddies in the Atlantic. Thermal fronts are detected from satellite sea-surface temperature (SST) analyses and ocean model forecasts. Eddy products describe the outlines and movement of cyclonic and anticyclonic eddies using AVISO trajectories.
 
-JUNO produces daily NetCDF maps of ocean temperature fronts and eddies in the Atlantic. Thermal fronts mark boundaries between water masses with different sea-surface temperatures (SST). The project maps them using satellite SST analyses and model forecasts. A separate workflow maps the outlines and movement of eddies from AVISO trajectory data.
++ATLANTIC CoLAB and FEUP developed this work for *JUNO – Robotic exploration of Atlantic waters*, with support from [FLAD](https://www.flad.pt/en/).
 
-+ATLANTIC CoLAB and FEUP developed this work for *JUNO – Robotic exploration of Atlantic waters*, with support from FLAD.
+![Project logos](images/two_logos.png)
 
+This README describes the `juno_infra` branch and its deployment on `gen-prod`. It replaces the legacy `colab2` cron/NAS2 operating instructions for this branch. The legacy deployment is independent and must be coordinated separately during cutover.
 
-<div id="top"></div>
+## Production architecture
 
-## Front Detection Algorithms
-<div id="top"></div>
+```mermaid
+flowchart TD
+    G[GitHub: juno_infra] --> W[Developer Git workspace]
+    W -->|Explicit deployment| P[Production JUNO scripts]
+    N[NASA Earthdata MUR] --> MD[MUR downloader]
+    C[Copernicus Marine] --> CD[Shared CMEMS downloader]
+    MD --> MR[QNAP MUR raw data]
+    CD --> CR[QNAP CMEMS raw data]
+    MR --> M[MUR fronts service]
+    CR --> F[CMEMS fronts service]
+    A[AVISO THREDDS] --> E[Eddies service]
+    P --> M
+    P --> F
+    P --> E
+    M --> L[Local NetCDF products]
+    F --> L
+    E --> L
+    L --> Q[QNAP public products]
+    M -.->|OnSuccess, delivery paused| R[FEUP Ripples]
+    E -.->|OnSuccess, delivery paused| R
+```
 
-<!-- PROJECT SHIELDS -->
-[![MIT License][license-shield]][license-url]
-[![LinkedIn][linkedin-shield]][linkedin-url]
-[![Website][website-shield]][website-url]
+### Code and execution environment
 
-<!-- MARKDOWN LINKS & IMAGES -->
-<!-- https://www.markdownguide.org/basic-syntax/#reference-style-links -->
+| Component | Location / identity |
+| --- | --- |
+| Development checkout | `/data/workspace/luisfigueiredo/JUNO` (example maintainer workspace) |
+| Production deployment | `/data/production/workflows/JUNO` |
+| Shared Conda environment | `/data/envs/shared/juno` |
+| Python executable | `/data/envs/shared/juno/bin/python` |
+| Production service account | `juno-runner` (primary group `dataadmin`, supplementary `datausers`) |
+| Service configuration | `/etc/systemd/system/` |
+| JUNO administration | `/etc/juno/juno_services.py` |
 
-<!-- LICENSE: replace with your license url -->
-[license-shield]: https://img.shields.io/github/license/othneildrew/Best-README-Template.svg?style=for-the-badge
-[license-url]: https://github.com/CoLAB-ATLANTIC/Template/blob/master/LICENSE.txt
+The workspace is a Git checkout for development, testing and version control. The production directory is a separate deployed copy of the necessary scripts and resources, not a second Git checkout. Production scripts are owned by root and executed by the dedicated service account. This allows JUNO to operate without depending on an individual maintainer's login or home directory.
 
-<!-- LINKEDIN -->
-[linkedin-shield]: https://img.shields.io/badge/-LinkedIn-black.svg?style=for-the-badge&logo=linkedin&colorB=555
-[linkedin-url]: https://www.linkedin.com/company/colabatlantic/
+A Git push or pull does **not** update production automatically. Deploy changes explicitly after testing. The production data directory is writable by the service account; code and credentials should remain protected.
 
-<!-- Website: Replace with projects website (if any) or leave +ATL website -->
-[website-shield]: https://img.shields.io/badge/-Website-black.svg?style=for-the-badge
-[website-url]: https://colabatlantic.com/
+## Data locations and products
 
-**Summary:** This project, made in partnership with +ATLANTIC CoLAB associate FEUP is a part of the JUNO project and it aims to provide different algorithms implemented in Python for the detection of oceanic fronts and the calculation of Frontal Probabilities on SST (Sea Surface Temperature) images at a given geographical location for a given period. This repository was supported by "JUNO - Robotic exploration of Atlantic waters" project from the *Fundação Luso-Americana para o Desenvolvimento* ([FLAD](https://www.flad.pt/en/))
+Raw data are stored on QNAP, mounted on `gen-prod` using NFS. MUR and CMEMS ingestion are separate from front detection. AVISO ingestion is handled directly by the eddies workflow.
 
-![Image of Project](/images/two_logos.png)
+| Input | Location |
+| --- | --- |
+| MUR SST | `/mnt/qnap/raw-data/eo/nasa/mur/temperature/portugal/` |
+| CMEMS temperature | `/mnt/qnap/raw-data/models/copernicus/cmems/global-physics/temperature/atlantic/` |
+| AVISO trajectories | Downloaded temporarily from AVISO THREDDS when needed |
 
-<!-- TABLE OF CONTENTS
-<details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li>
-      <a href="#about-the-project">About The Project</a>
-      <ul>
-        <li><a href="#built-with">Built With</a></li>
-      </ul>
-    </li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li><a href="#usage">Usage</a></li>
-    <li><a href="#roadmap">Roadmap</a></li>
-    <li><a href="#contributing">Contributing</a></li>
-    <li><a href="#license">License</a></li>
-    <li><a href="#contact">Contact</a></li>
-    <li><a href="#acknowledgments">Acknowledgments</a></li>
-  </ol>
-</details> -->
+Local products are stored under `/data/production/workflows/JUNO/data/`. Published products are stored under `/mnt/qnap/products/public/marine/ocean-indicators/`.
 
-## About the Project
+| Product | Local subdirectory | QNAP subdirectory | Filename |
+| --- | --- | --- | --- |
+| MUR fronts | `MUR_daily_fronts_netcdf/` | `thermal-fronts/mur/` | `YYYYMMDD00.nc` |
+| CMEMS fronts | `CMEMS_daily_fronts_netcdf/` | `thermal-fronts/cmems/` | `YYYYMMDD00.nc` |
+| AVISO eddies | `AVISO_netcdf/` | `eddies/` | `eddies_YYYYMMDD.nc` |
 
-The landscape of scientific and technological endeavours will change significantly because of the amplification power of networking. Geographic distance is no longer a significant barrier; open-source and open science are "force multipliers". Inspired by open-source principles, the +ATLANTIC team worked on the search, revision and implementation of the main algorithms developed to detect and follow oceanic fronts in the last months. Some were hidden behind several years of dust, and others are uncovered in the open-source world. The search process also included in-person and remote meetings with several researchers who collaborated gently with us to put our idea into practice. After concluding the search, the three main and most used algorithms to detect thermal fronts in the ocean were aggregated, simplified, and adapted partly to a single programming language, Python. The three algorithms chosen were: Canny, BOA and Cayula-Cornillon. They were all applied to historical data (frontal probability maps) and near-real-time both from models and satellite sea surface temperature products. 
+Filenames represent the **data date**, not the processing date. For MUR, the `00` suffix is a filename convention; the source analysis is at 09:00 UTC. Both front products contain `sst` in °C and the `Canny`, `BOA` and `CCA` layers (1 = detected front; other cells are NaN or masked). MUR uses latitude–longitude arrays; CMEMS includes a one-step time dimension. Eddy products contain `cyc_shape`, `cyc_centr`, `anticyc_shape` and `anticyc_centr`.
 
+## Daily processing pipeline
+
+### MUR satellite thermal fronts
+
+1. The independent NASA MUR downloader, installed at `/data/production/tools/mur_downloader`, discovers the latest available JPL MUR v4.1 analysis through NASA Earthdata and retrieves the regional 09:00 UTC SST fields using OPeNDAP. This replaces NOAA CoastWatch ERDDAP, which was unreachable during migration.
+2. It maintains a rolling seven-day input selection, covering 35–45°N and 19–5°W at 0.01° resolution (1001 × 1401 grid). SST is stored in Celsius. Existing inputs may be refreshed as needed.
+3. [`src/MUR_daily_fronts_infra.py`](src/MUR_daily_fronts_infra.py) reads the recent available QNAP inputs. It applies the Atlantic open-ocean shapefile mask before detection, excluding inland water bodies as well as land, and calculates Canny, BOA and CCA fronts.
+4. The script checks the masked SST, coordinates and processing configuration against existing products. Unchanged valid products are reused; changed inputs or algorithm code trigger regeneration. It writes verified NetCDFs locally and publishes them to QNAP. A rolling lookback allows recovery from recent missed runs, but is not an unlimited historical backfill.
+
+The mask and its shapefile sidecars are deployed under `data/atlantic_shapefile/`. NASA data availability determines the latest product date; it is not guaranteed to be exactly two days before execution.
+
+### CMEMS model thermal fronts
+
+The shared CMEMS downloader is located at `/data/production/tools/cmems_downloader`. It supplies daily near-surface temperature fields from the Copernicus Marine 1/12° global physics model (approximately 0.5 m depth). JUNO does not download these inputs itself.
+
+[`src/CMEMS_daily_fronts_infra.py`](src/CMEMS_daily_fronts_infra.py) selects available dated inputs from the current UTC date through the available forecast horizon, applies Canny, BOA and CCA, clips the products to the Atlantic study area and publishes the resulting NetCDFs locally and on QNAP. Unlike the legacy workflow, it is not limited to a single D+7 forecast.
+
+**Upstream dependency:** the CMEMS downloader is maintained separately. Its automatic schedule and operational status were not yet confirmed at the time of this documentation (31 December 2026). JUNO can process available inputs, but successful front processing does not prove that the upstream forecasts are fresh. Confirm ingestion with its maintainer before declaring the complete pipeline operational.
+
+### AVISO eddies
+
+[`src/eddies_daily_infra.py`](src/eddies_daily_infra.py) reads the AVISO THREDDS catalogue for the latest near-real-time cyclonic and anticyclonic trajectory datasets. It uses their common available end date and identifies missing products between the earliest local product and that date. An empty archive starts at the latest common date rather than downloading the entire historical archive.
+
+When products are missing, the script downloads both trajectory files, reads the required observations in bounded blocks, selects regional observations from D−7 through D inclusive, groups observations by track and renders the latest outline and centroid positions. It validates and publishes daily NetCDFs and removes temporary downloads. If no products are missing, it avoids downloading the full trajectories. AVISO publication latency means the latest eddy date may be considerably older than the execution date.
+
+## Scheduling and distribution
+
+The new deployment uses systemd timers and oneshot services rather than cron. All scheduled times below are UTC.
+
+| Timer | Service | Baseline schedule |
+| --- | --- | --- |
+| `mur-downloader.timer` | `mur-downloader.service` | 06:00 daily |
+| `juno-eddies.timer` | `juno-eddies.service` | 08:00 daily |
+| `juno-mur.timer` | `juno-mur.service` | 09:15 daily |
+| `juno-cmems.timer` | `juno-cmems.service` | 09:15 daily |
+
+The MUR downloader runs as `downloader`; the three JUNO generation services run as `juno-runner`. MUR and CMEMS run independently. The JUNO services have retry controls (20-minute retry delay, four starts per six hours). QNAP publication occurs within each processing workflow, not through separate scheduled rsync jobs.
+
+An additional MUR ingestion at 15:00 and processing at 15:15 UTC has been proposed. Its installation has not been confirmed. Check the effective schedules rather than assuming these additional runs are active:
+
+```bash
+sudo systemctl list-timers --all | grep -E 'juno|mur-downloader|cmems'
+sudo systemctl show mur-downloader.timer juno-mur.timer -p TimersCalendar
+```
+
+### FEUP Ripples delivery — paused pending approval
+
+| Service | Destination |
+| --- | --- |
+| `juno-ripples-mur.service` | `ramp@ripples.lsts.pt:/home/ramp/colab/` |
+| `juno-ripples-eddies.service` | `ramp@ripples.lsts.pt:/home/ramp/colab/eddies/` |
+
+These transfer services are triggered through systemd `OnSuccess=` after successful MUR or AVISO processing, not by fixed transfer timers. They use rsync over SSH, select the expected NetCDF filenames, wait for processing locks and do not delete remote files. CMEMS is published to QNAP only.
+
+Keep delivery paused until management approves the cutover. Verify the current setting before manual tests:
+
+```bash
+sudo /etc/juno/juno_services.py disable ripples
+sudo /etc/juno/juno_services.py status
+```
+
+The pause applies to the new deployment only. The legacy server may still send files independently. Coordinate disabling legacy transfers with the project owner before enabling the new delivery.
+
+After approval, the FEUP administrator must authorize the dedicated public key (`/etc/juno/ripples_ed25519.pub`) for the `ramp` account and provide the SSH host key fingerprint through a trusted channel. Pin the verified fingerprint and check delivery readiness:
+
+```bash
+sudo /etc/juno/juno_services.py trust 'SHA256:<verified-fingerprint>'
+sudo /etc/juno/juno_services.py check ripples
+sudo /etc/juno/juno_services.py enable ripples
+```
+
+Do not enable delivery until these checks and management approval are complete.
+
+## Credentials and dependencies
+
+- NASA Earthdata: the downloader uses systemd `LoadCredential` with `/etc/mur-downloader/earthdata.token`. Monitor token expiry (approximately 60 days for the token used during migration) and renew before expiry. Use the downloader's credential configuration procedure; verify its installed location before running it.
+- AVISO: configure the private user credential file with `src/eddies_daily_infra.py --configure` using the shared Python environment. The installer imports it into root-protected `/etc/juno/aviso.json`; systemd exposes it to the service via `LoadCredential=aviso.json:/etc/juno/aviso.json`. Never commit credentials.
+- CMEMS: credentials and ingestion configuration belong to the separate shared downloader, not JUNO.
+- Ripples: dedicated SSH key and pinned host key managed under `/etc/juno/`. Never share the private key.
+
+The shared Conda environment provides Python, NumPy, xarray, netCDF4, SciPy, OpenCV, Matplotlib, geospatial libraries and other dependencies. The new eddy workflow does not require the legacy `ncks` preprocessing step. QNAP mounts and appropriate read/write permissions are required.
+
+## Operations and troubleshooting
+
+Run the following on `gen-prod` with appropriate administrative permissions:
+
+```bash
+sudo /etc/juno/juno_services.py status
+sudo /etc/juno/juno_services.py check jobs
+sudo systemctl list-timers --all | grep -E 'juno|mur-downloader'
+```
+
+To manually run processing, first verify that Ripples is paused if external delivery is not authorized. These commands generate real products and may update QNAP; they are not dry runs.
+
+```bash
+sudo systemctl start juno-mur.service
+sudo systemctl start juno-cmems.service
+sudo systemctl start juno-eddies.service
+```
+
+Inspect logs using the systemd journal:
+
+```bash
+sudo journalctl -u mur-downloader.service --since today --no-pager
+sudo journalctl -u juno-mur.service --since today --no-pager
+sudo journalctl -u juno-cmems.service --since today --no-pager
+sudo journalctl -u juno-eddies.service --since today --no-pager
+```
+
+A successful oneshot service normally returns to `inactive (dead)` after completion. Check its result and logs, not just its active state. For missing products, check the raw inputs and their represented dates, QNAP mounts and permissions, processing logs, local output and published copy. For AVISO, zero missing dates can be normal. For MUR, reusing verified products can be normal. An `OnSuccess=` message alone does not establish that Ripples delivery occurred.
+
+## Updating production code
+
+The installer `juno_services.py` originally deployed the required scripts and resources from the checkout. For subsequent individual code updates, work in the Git checkout, test the change, commit and push it, and deploy explicitly while affected services are idle. Example for the shared CCA implementation:
+
+```bash
+cd /data/workspace/luisfigueiredo/JUNO
+git branch --show-current  # expected: juno_infra
+git status
+# After editing and testing:
+git add src/CayulaCornillon_xarray.py
+git commit -m "Describe the CCA change"
+git push
+
+# Confirm affected services are not running before deploying.
+systemctl is-active juno-mur.service juno-cmems.service
+sudo install -o root -g root -m 0644 \
+    src/CayulaCornillon_xarray.py \
+    /data/production/workflows/JUNO/src/CayulaCornillon_xarray.py
+
+sha256sum src/CayulaCornillon_xarray.py \
+    /data/production/workflows/JUNO/src/CayulaCornillon_xarray.py
+```
+
+Identical SHA-256 hashes verify identical file contents. Python-only updates do not require a systemd daemon reload; changes to unit files do. Keep the Git commit as a rollback reference and redeploy the previous tested version if necessary. Do not copy personal credentials or overwrite production data when deploying code.
+
+### Migration validation status (31 December 2026)
+
+- Automatic MUR, CMEMS and AVISO processing runs completed successfully and products were present locally and on QNAP.
+- NASA MUR ingestion completed successfully.
+- The CCA empty-population fix was applied and the workspace and production file hashes were confirmed identical. Validation of the corrected algorithm on production NetCDF inputs remains pending. The fix skips candidate thresholds with an empty temperature population before computing means; valid thresholds are unchanged.
+- CMEMS upstream automation and the optional afternoon MUR schedule remain to be confirmed.
+- Ripples delivery must remain paused pending management approval and SSH verification.
+
+## Scientific methods
+
+The daily workflows use three independent front detection algorithms. The [analysis notebooks](notebooks/) provide single-day examples and historical frontal probability maps. Both production front scripts share [BOA](src/BOA.py) and [CCA](src/CayulaCornillon_xarray.py). Daily BOA thresholds are 0.05 for MUR and 0.6 for CMEMS, as documented in the existing project. Historical probability maps describe the frequency of detected fronts at each grid cell, rather than a probability estimated by the daily detector.
 
 ### Canny Algorithm
 
@@ -98,72 +248,6 @@ CCA is probably the most used algorithm in studies about ocean fronts, even in t
 
 [CCA frontal probabilities notebook](notebooks/CayulaCornillon_frontal_prob.ipynb)
 
-
-## Daily products
-
-Each filename carries the **date represented by the data**. Paths below are relative to the project's `data/` directory.
-
-| Product | Source and coverage | Output |
-| --- | --- | --- |
-| MUR thermal fronts | JPL MUR v4.1 satellite SST analysis via NOAA CoastWatch ERDDAP. Uses the 09:00 UTC field from **two days before** the run, on a 0.01° grid covering 35–45°N, 19–5°W. | `MUR_daily_fronts_netcdf/YYYYMMDD00.nc` |
-| CMEMS thermal fronts | Copernicus Marine daily 1/12° global ocean model. Uses the near-surface temperature forecast (about 0.5 m depth) for **seven days after** the run and clips the result to the Atlantic study area. | `CMEMS_daily_fronts_netcdf/YYYYMMDD00.nc` |
-| AVISO eddies | Near-real-time cyclonic and anticyclonic eddy trajectories. Each map shows the latest available outline per track and its centroid positions from the preceding seven days through the product date, inclusive. | `AVISO_netcdf/eddies_YYYYMMDD.nc` |
-
-Both front products contain `sst` in °C and three independent detection layers. A value of `1` marks a detected front. Other cells are NaN or masked, including land. MUR stores two-dimensional latitude–longitude arrays. CMEMS also includes a one-step time dimension.
-
-## How the maps are made
-
-- **Canny** smooths the SST field and links temperature edges using two gradient thresholds. The MUR implementation uses the Atlantic open-ocean mask to suppress coastline edges.
-- **Belkin–O’Reilly (BOA)** applies selective median filtering and measures the temperature gradient. The daily scripts flag values at or above 0.05 for MUR and 0.6 for CMEMS.
-- **Cayula–Cornillon (CCA)** examines overlapping windows for two distinct temperature populations and traces the boundary where each population forms a coherent patch.
-- **AVISO eddies** uses the track IDs and contours supplied by AVISO. The script groups observations by track, computes polygon centroids and renders four masks in memory. The NetCDF stores cyclonic outlines and centroids in `cyc_shape` and `cyc_centr`, with `anticyc_shape` and `anticyc_centr` for anticyclonic eddies.
-
-The [analysis notebooks](notebooks/) include single-day examples and historical frontal probability maps. These maps show how often each detector identified a front at a grid cell over a selected period. The daily front scripts share the [BOA](src/BOA.py) and [CCA](src/CayulaCornillon_xarray.py) implementations.
-
-## Company server pipeline
-
-The company server runs three Python jobs and five rsync jobs each day. Cron starts them at fixed times in the **server's local time zone**. The project lives at `/home/colabatlantic2/projects/JUNO`, and all three scripts use `/home/colabatlantic2/anaconda3/envs/juno/bin/python`.
-
-### 09:15 · Generate the two thermal-front products
-
-The MUR and CMEMS scripts start independently. Each downloads one temperature field, applies Canny, BOA and CCA, and writes the SST field and the three detection layers into one NetCDF. For example, on a **10 September 2026** run:
-
-| Job | Source file saved under `data/` | Processing and expected output under `data/` |
-| --- | --- | --- |
-| [MUR](src/MUR_daily_fronts_netcdf3.py) | `MUR_daily_data/sst_20260908.nc` | Downloads the 8 September satellite analysis for the regional grid and uses the open-ocean shapefile to mask the Canny detections. Writes `MUR_daily_fronts_netcdf/2026090800.nc`. |
-| [CMEMS](src/CMEMS_daily_fronts_netcdf.py) | `CMEMS_daily_data/CMEMS_2026-09-17.nc` | Downloads the 17 September forecast, runs the detectors on the near-surface model field, then clips the SST and fronts to the Atlantic study area and adds the forecast time. Writes `CMEMS_daily_fronts_netcdf/2026091700.nc`. |
-
-A same-day rerun refreshes that job's source file and output. The following morning each script advances its target date by one day, so a failed generation can leave a gap in the front archive.
-
-### 10:01 and 10:15 · Distribute available products
-
-Each row is a separate rsync invocation. Ripples transfers use SSH. NAS2 transfers write to the mounted filesystem on the company server.
-
-| Time | Local source under `data/` | Destination |
-| --- | --- | --- |
-| 10:01 | `MUR_daily_fronts_netcdf/` | `ramp@ripples.lsts.pt:/home/ramp/colab/` |
-| 10:01 | `MUR_daily_fronts_netcdf/` | `/mnt/nas2/data_lake/MURThermalFronts` |
-| 10:15 | `CMEMS_daily_fronts_netcdf/` | `/mnt/nas2/data_lake/CMEMSThermalFronts` |
-| 10:15 | `AVISO_netcdf/` | `ramp@ripples.lsts.pt:/home/ramp/colab/eddies` |
-| 10:15 | `AVISO_netcdf/` | `/mnt/nas2/EDDIES_AVISO` |
-
-Each transfer scans the source directory and copies missing or changed files. There is no completion check between Python and rsync. MUR has 46 minutes from launch to its scheduled transfer, and CMEMS has one hour. If a file is still being written, rsync can encounter an unfinished product. A completed file that missed its transfer can be picked up on the next day's scan.
-
-### 12:45 · Fill gaps in the eddy archive
-
-1. The [eddy script](src/eddies_cron_complete_no_images.py) reads the AVISO catalogue and selects the latest cyclonic and anticyclonic trajectory files. It takes the end date from the cyclonic filename and compares it with the dated files in `data/AVISO_netcdf/`.
-2. It looks for missing dates from the earliest local product through that end date. An empty archive starts with the latest available date. If all dates are present, the job exits before downloading the trajectories.
-3. When dates are missing, the script downloads the two trajectory files into `data/AVISO_data/`. It uses `ncks` to retain the track IDs, times, positions and contours. For each missing date, it selects regional observations from the preceding seven days through that date, renders the outlines and centroid positions in memory, and writes `data/AVISO_netcdf/eddies_YYYYMMDD.nc`. It removes intermediate files after processing.
-
-The morning transfers have already run by 12:45. An eddy file generated on 10 September will therefore normally reach **both Ripples and NAS2 at 10:15 on 11 September**, whatever observation date appears in its filename.
-
-### Checking a run
-
-**Paths and dependencies.** In this checkout, set `JUNO_DATA_DIR=/home/colabatlantic2/projects/JUNO/data` to align the front scripts with the server's rsync paths. Their default is `/app/data`. Both expect `atlantic_shapefile/aoi_atlantic_clip.shp` and its sidecar files under the data directory. CMEMS reads `COPERNICUS_USERNAME` and `COPERNICUS_PASSWORD`, or falls back to `copernicus_login.txt` there. The scheduled eddy script uses the company data paths directly and requires `EDDIES_USER`, `EDDIES_PASS` and the NCO `ncks` command.
-
-Start with the expected product date in the local output directory. If the file is absent, check the producing script's `src/<script-name>.log`. The eddy log also reports the latest AVISO date and the number of missing dates, so a run with zero new files can be normal. If the local file exists but has not reached Ripples, check its modification time against the transfer window and read `/home/colabatlantic2/logs/rsync_juno.log` (MUR) or `/home/colabatlantic2/logs/rsync_juno_eddies.log` (AVISO). These logs and the Python logs are overwritten on each run. For NAS2, check the destination directory directly because the supplied cron entries specify no transfer log.
-
-The repository also includes a [Docker deployment guide](docs/Docker.md). The [container crontab](docker/juno.cron) has its own schedule and uses a different eddy script.
 
 ## Credits
 
