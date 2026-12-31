@@ -71,11 +71,11 @@ def getFrontInWindow(w, head, minTheta, minPopProp, minPopMeanDiff, minSinglePop
         popACount = sum(y[0:k+1])                   #sum of frequencies (y) from populationA
         popBCount = sum(y[k+1:])                    #sum of frequencies (y) from populationB
     
+        # A threshold needs observations on both sides to define two means.
+        if popACount == 0 or popBCount == 0:
+            continue
         popAMean = popASum/popACount
-        try:                                  #to avoid the zerodivisionerror that was poping up 
-            popBMean = popBSum/popBCount
-        except ZeroDivisionError:
-            popBMean = 0
+        popBMean = popBSum/popBCount
         separation = popACount * popBCount * (popAMean - popBMean) * (popAMean - popBMean)
         if separation>threshSeparation:
             threshSeparation = separation
